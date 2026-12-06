@@ -3,7 +3,7 @@ local scriptUrl = "https://raw.githubusercontent.com/broketoe123/General/refs/he
 local WindUI = loadstring(game:HttpGet("https://github.com/Footagesus/WindUI/releases/latest/download/main.lua"))()
 
 local Window = WindUI:CreateWindow({
-	Title = "Stunned Hub - " .. game:GetService("MarketplaceService"):GetProductInfo(game.PlaceId).Name,
+	Title = "Unnamed Hub - " .. game:GetService("MarketplaceService"):GetProductInfo(game.PlaceId).Name,
 	Icon = "compass",
 	Author = "stun3d",
 	Folder = "+1LFT",
@@ -1780,9 +1780,20 @@ local function invokeFuse(ids)
 	return ok
 end
 
+local function isBlockedItem(item)
+	if not item then
+		return false
+	end
+	local variant = item.Variant or "Normal"
+	if variant:lower() ~= "normal" and blacklistMutations[variant] == true then
+		return true
+	end
+	return isBlacklistedKey(item.Key)
+end
+
 local function addMissingKeys(set, plan)
 	for _, slot in ipairs(plan and plan.Slots or {}) do
-		if not slot.Item and slot.Key then
+		if (not slot.Item or isBlockedItem(slot.Item)) and slot.Key then
 			set[slot.Key] = true
 		end
 	end
