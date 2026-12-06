@@ -1,4 +1,4 @@
-local scriptUrl = ""
+local scriptUrl = "https://raw.githubusercontent.com/broketoe123/General/refs/heads/main/scripts/test/treasurefarm.luau"
 
 local WindUI = loadstring(game:HttpGet("https://github.com/Footagesus/WindUI/releases/latest/download/main.lua"))()
 
