@@ -319,6 +319,9 @@ local Ext = {
 	autoBoost = false,
 	autoClick = false,
 	autoRejoin = false,
+	autoExec = false,
+	execQueued = false,
+	rejoinQueued = false,
 	rejoining = false,
 }
 
@@ -376,7 +379,7 @@ function Store.path(name)
 end
 
 function Store.cleanName(text)
-	local name = tostring(text or ""):gsub("[^%w%-_ ]", ""):gsub("^%s+", ""):gsub("%s+$", "")
+	local name = tostring(text or ""):gsub("[^%w%-_ ]", ""):gsub("^[%s_]+", ""):gsub("%s+$", "")
 	return name ~= "" and name or nil
 end
 
@@ -398,6 +401,7 @@ function Store.writeMeta()
 				Current = Store.name,
 				AutoSave = Store.autoSave,
 				AutoLoad = Store.autoLoad,
+				AutoExecute = Ext.autoExec,
 			})
 		)
 	end)
@@ -416,7 +420,7 @@ function Store.list()
 		pcall(function()
 			for _, path in ipairs(listfiles(Store.dir)) do
 				local name = path:match("([^/\\]+)%.json$")
-				if name and name ~= "_meta" then
+				if name and name:sub(1, 1) ~= "_" then
 					table.insert(names, name)
 				end
 			end
@@ -430,7 +434,7 @@ function Store.list()
 end
 
 function Store.read(name)
-	if not (isfile and readfile) then
+	if type(name) ~= "string" or name:sub(1, 1) == "_" or not (isfile and readfile) then
 		return nil
 	end
 	local file = Store.path(name)
@@ -451,7 +455,7 @@ if isfile and readfile and isfile(Store.dir .. "/_meta.json") then
 		return HttpService:JSONDecode(readfile(Store.dir .. "/_meta.json"))
 	end)
 	if ok and type(meta) == "table" then
-		if type(meta.Current) == "string" and Store.cleanName(meta.Current) then
+		if type(meta.Current) == "string" and Store.cleanName(meta.Current) == meta.Current then
 			Store.name = meta.Current
 		end
 		if type(meta.AutoSave) == "boolean" then
@@ -508,6 +512,7 @@ local function writeConfig(name)
 			AutoBoostTrain = Ext.autoBoost,
 			AutoClickTrain = Ext.autoClick,
 			AutoRejoin = Ext.autoRejoin,
+			AutoExecute = Ext.autoExec,
 		}))
 	end)
 end
@@ -614,6 +619,7 @@ local function loadSettings(name)
 		AutoBoostTrain = "autoBoost",
 		AutoClickTrain = "autoClick",
 		AutoRejoin = "autoRejoin",
+		AutoExecute = "autoExec",
 	}) do
 		if type(data[key]) == "boolean" then
 			Ext[field] = data[key]
@@ -3019,6 +3025,17 @@ do
 		end)
 	end
 
+	local function waitTrainReady()
+		if not game:IsLoaded() then
+			game.Loaded:Wait()
+		end
+		LP:WaitForChild("PlayerGui"):WaitForChild("MainUI")
+		if not LP.Character then
+			LP.CharacterAdded:Wait()
+		end
+		task.wait(2)
+	end
+
 	function Ext.setAutoBoost(on)
 		Ext.autoBoost = on
 		if not on or boostRunning then
@@ -3026,16 +3043,15 @@ do
 		end
 		boostRunning = true
 		task.spawn(function()
+			pcall(waitTrainReady)
 			while Ext.autoBoost do
 				pcall(function()
 					for _, d in ipairs(LP.PlayerGui:GetDescendants()) do
-						if d.Name == "MultiGain" and d:IsA("GuiButton") then
-							if d.Visible and d.Active and d.Interactable then
-								if firesignal then
-									firesignal(d.Activated)
-								else
-									d:Activate()
-								end
+						if d.Name == "MultiGain" and d:IsA("GuiButton") and d.Visible and d.Active and d.Interactable then
+							if firesignal then
+								firesignal(d.Activated)
+							else
+								d:Activate()
 							end
 							break
 						end
@@ -3054,14 +3070,23 @@ do
 		end
 		clickRunning = true
 		task.spawn(function()
+			pcall(waitTrainReady)
+			local remote = nil
 			while Ext.autoClick do
 				pcall(function()
-					for _, v in ipairs(LP.PlayerGui.MainUI.Train:GetChildren()) do
-						if v.Name == "TrainingGainAnimation" then
-							v:Destroy()
+					if not remote or not remote.Parent then
+						remote = ReplicatedStorage:WaitForChild("Shared"):WaitForChild("Packages"):WaitForChild("TypedRemote"):WaitForChild("TrainingTap")
+					end
+					local mainUI = LP.PlayerGui:FindFirstChild("MainUI")
+					local train = mainUI and mainUI:FindFirstChild("Train")
+					if train then
+						for _, v in ipairs(train:GetChildren()) do
+							if v.Name == "TrainingGainAnimation" then
+								v:Destroy()
+							end
 						end
 					end
-					ReplicatedStorage.Shared.Packages.TypedRemote.TrainingTap:FireServer(Vector2.new(0.80978262424468994, 0.4906485378742218))
+					remote:FireServer(Vector2.new(0.80978262424468994, 0.4906485378742218))
 				end)
 				task.wait(0.05)
 			end
@@ -3150,15 +3175,40 @@ do
 		end)
 	end
 
+	function Ext.queueLoader(checkMeta)
+		local source = Store.loaderSource()
+		if not (source and queue_on_teleport) then
+			return
+		end
+		local metaCheck = ""
+		if checkMeta then
+			metaCheck = 'local okMeta, meta = pcall(function() return game:GetService("HttpService"):JSONDecode(readfile("' .. Store.dir .. '/_meta.json")) end) if okMeta and type(meta) == "table" and meta.AutoExecute == false then return end '
+		end
+		local guard = 'local env = getgenv() if env.__StunnedQueued and tick() - env.__StunnedQueued < 15 then return end env.__StunnedQueued = tick() '
+		pcall(queue_on_teleport, metaCheck .. guard .. source)
+	end
+
+	function Ext.setAutoExec(on)
+		Ext.autoExec = on
+		Store.writeMeta()
+		if on and not Ext.execQueued then
+			Ext.execQueued = true
+			Ext.queueLoader(true)
+		end
+	end
+
 	function Ext.rejoin()
 		if Ext.rejoining or not Store.loaderSource() then
 			return
 		end
 		Ext.rejoining = true
+		if Store.autoSave then
+			writeConfig(Store.name)
+		end
 		Ext.saveState()
-		local source = Store.loaderSource()
-		if source and queue_on_teleport then
-			pcall(queue_on_teleport, source)
+		if not Ext.rejoinQueued then
+			Ext.rejoinQueued = true
+			Ext.queueLoader(false)
 		end
 		task.spawn(function()
 			while true do
@@ -3217,12 +3267,16 @@ do
 		Ext.setAntiAfk(Ext.antiAfk)
 		Ext.setAutoBoost(Ext.autoBoost)
 		Ext.setAutoClick(Ext.autoClick)
+		if Store.loaderSource() then
+			Ext.setAutoExec(Ext.autoExec)
+		end
 	end
 end
 
 local function buildUI()
 	local FarmTab = Window:Tab({ Title = "Farm", Icon = "pickaxe" })
 	local MiscTab = Window:Tab({ Title = "Misc", Icon = "sliders-horizontal" })
+	local TrainTab = Window:Tab({ Title = "Training", Icon = "dumbbell" })
 	local TreasuresTab = Window:Tab({ Title = "Treasures", Icon = "gem" })
 	local RelicsTab = Window:Tab({ Title = "Relics", Icon = "award" })
 	local PlayerTab = Window:Tab({ Title = "LocalPlayer", Icon = "user" })
@@ -3763,6 +3817,10 @@ local function buildUI()
 			end, function(Value)
 				Ext.autoRejoin = Value
 			end)
+
+			toggle(MiscTab, "Auto Execute", nil, function()
+				return Ext.autoExec
+			end, Ext.setAutoExec)
 		end
 
 		toggle(MiscTab, "Instant Prompt", nil, function()
@@ -3773,11 +3831,11 @@ local function buildUI()
 			return Ext.antiAfk
 		end, Ext.setAntiAfk)
 
-		toggle(MiscTab, "Auto Boost Train", nil, function()
+		toggle(TrainTab, "Auto Boost Train", nil, function()
 			return Ext.autoBoost
 		end, Ext.setAutoBoost)
 
-		toggle(MiscTab, "Auto Click Train", nil, function()
+		toggle(TrainTab, "Auto Click Train", nil, function()
 			return Ext.autoClick
 		end, Ext.setAutoClick)
 
