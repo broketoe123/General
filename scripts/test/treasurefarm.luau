@@ -325,6 +325,15 @@ local Ext = {
 	rejoining = false,
 }
 
+local DBG = {
+	collectLogOn = false,
+	stageLogOn = false,
+	dbItemWhitelist = {},
+	dbMutWhitelist = {},
+	dbOn = false,
+	dbAlways = false,
+}
+
 local function keysOf(set)
 	local out = {}
 	for k in pairs(set) do
@@ -513,6 +522,15 @@ local function writeConfig(name)
 			AutoClickTrain = Ext.autoClick,
 			AutoRejoin = Ext.autoRejoin,
 			AutoExecute = Ext.autoExec,
+			AutoFarm = Ext.autoRejoin and autoFarmEnabled or false,
+			AutoUseMachine = Ext.autoRejoin and autoUseMachine or false,
+			BlackScreen = Ext.autoRejoin and game:GetService("CoreGui"):FindFirstChild("MobileBlackScreen") ~= nil or false,
+			LogCollect = DBG.collectLogOn,
+			LogStage = DBG.stageLogOn,
+			LogDatabase = DBG.dbOn,
+			LogDatabaseAlways = DBG.dbAlways,
+			DbItemWhitelist = keysOf(DBG.dbItemWhitelist),
+			DbMutWhitelist = keysOf(DBG.dbMutWhitelist),
 		}))
 	end)
 end
@@ -625,6 +643,23 @@ local function loadSettings(name)
 			Ext[field] = data[key]
 		end
 	end
+	Ext.resume = {
+		AutoFarm = data.AutoFarm == true,
+		AutoUseMachine = data.AutoUseMachine == true,
+		Black = data.BlackScreen == true,
+	}
+	for key, field in pairs({
+		LogCollect = "collectLogOn",
+		LogStage = "stageLogOn",
+		LogDatabase = "dbOn",
+		LogDatabaseAlways = "dbAlways",
+	}) do
+		if type(data[key]) == "boolean" then
+			DBG[field] = data[key]
+		end
+	end
+	fillSet(DBG.dbItemWhitelist, data.DbItemWhitelist)
+	fillSet(DBG.dbMutWhitelist, data.DbMutWhitelist)
 	return true
 end
 
@@ -1080,23 +1115,11 @@ local PRIORITY_CHECK = {
 	["Biome Required"] = "Biome",
 	["Relic Required"] = "Relic",
 }
-local DBG = {
-	collectLogOn = false,
-	stageLogOn = false,
-	dbItemWhitelist = {},
-	dbMutWhitelist = {},
-	dbOn = false,
-	dbAlways = false,
-	debugGui = nil,
-	debugContainer = nil,
-	debugRows = {},
-	debugOrder = 0,
-	dbGui = nil,
-	dbScroll = nil,
-	dbItems = {},
-	dbMuts = {},
-	dbData = {},
-}
+DBG.debugRows = {}
+DBG.debugOrder = 0
+DBG.dbItems = {}
+DBG.dbMuts = {}
+DBG.dbData = {}
 local FX = {
 	ANIM_IDLE = "rbxassetid://73046372853980",
 	ANIM_FARM = "rbxassetid://122976208384043",
@@ -3157,24 +3180,6 @@ do
 		end)
 	end
 
-	function Ext.saveState()
-		if not writefile then
-			return
-		end
-		Store.ensureDir()
-		pcall(function()
-			writefile(
-				Store.dir .. "/_rejoin.json",
-				HttpService:JSONEncode({
-					Time = os.time(),
-					AutoFarm = autoFarmEnabled,
-					AutoUseMachine = autoUseMachine,
-					Black = game:GetService("CoreGui"):FindFirstChild("MobileBlackScreen") ~= nil,
-				})
-			)
-		end)
-	end
-
 	function Ext.queueLoader(checkMeta)
 		local source = Store.loaderSource()
 		if not (source and queue_on_teleport) then
@@ -3205,7 +3210,6 @@ do
 		if Store.autoSave then
 			writeConfig(Store.name)
 		end
-		Ext.saveState()
 		if not Ext.rejoinQueued then
 			Ext.rejoinQueued = true
 			Ext.queueLoader(false)
@@ -3229,14 +3233,7 @@ do
 	end
 
 	function Ext.restore()
-		local file = Store.dir .. "/_rejoin.json"
-		if not (Ext.autoRejoin and Store.loaderSource() and isfile and readfile and isfile(file)) then
-			return
-		end
-		local ok, state = pcall(function()
-			return HttpService:JSONDecode(readfile(file))
-		end)
-		if not ok or type(state) ~= "table" or type(state.Time) ~= "number" or os.time() - state.Time > 120 then
+		if not (Ext.autoRejoin and Ext.resume) then
 			return
 		end
 		task.spawn(function()
@@ -3244,14 +3241,14 @@ do
 				game.Loaded:Wait()
 			end
 			task.wait(3)
-			for key, element in pairs({
-				AutoUseMachine = Ext.biomeToggle,
-				Black = Ext.blackToggle,
-				AutoFarm = Ext.farmToggle,
+			for _, entry in ipairs({
+				{ "AutoUseMachine", Ext.biomeToggle },
+				{ "Black", Ext.blackToggle },
+				{ "AutoFarm", Ext.farmToggle },
 			}) do
-				if state[key] == true and element then
+				if Ext.resume[entry[1]] == true and entry[2] then
 					pcall(function()
-						element:Set(true)
+						entry[2]:Set(true)
 					end)
 					task.wait(0.5)
 				end
@@ -3534,7 +3531,7 @@ local function buildUI()
 			else
 				stopAll()
 			end
-		end, false)
+		end)
 
 		toggle(FarmTab, "Skip Farm", nil, function()
 			return CONFIG.FastFarm
@@ -3731,7 +3728,7 @@ local function buildUI()
 			if Value then
 				startBiomeMachineLoop()
 			end
-		end, false)
+		end)
 
 		local requirementsPanel = FarmTab:Paragraph({
 			Title = "Biome Requirements",
@@ -3839,7 +3836,7 @@ local function buildUI()
 			return Ext.autoClick
 		end, Ext.setAutoClick)
 
-		Ext.blackToggle = toggle(MiscTab, "Black Screen", "Tap the screen 3 times to turn off.", false, Ext.setBlack, false)
+		Ext.blackToggle = toggle(MiscTab, "Black Screen", "Tap the screen 3 times to turn off.", false, Ext.setBlack)
 	end
 
 	local function buildTreasuresTab()
@@ -4124,42 +4121,32 @@ local function buildUI()
 	buildPlayerTab()
 	buildConfigTab()
 
-	DebugTab:Toggle({
-		Title = "Item collect log",
-		Value = DBG.collectLogOn,
-		Callback = function(Value)
-			DBG.collectLogOn = Value
-			DBG.updateDebugPanel()
-		end,
-	})
+	toggle(DebugTab, "Item collect log", nil, function()
+		return DBG.collectLogOn
+	end, function(Value)
+		DBG.collectLogOn = Value
+		DBG.updateDebugPanel()
+	end)
 
-	DebugTab:Toggle({
-		Title = "Stage log",
-		Value = DBG.stageLogOn,
-		Callback = function(Value)
-			DBG.stageLogOn = Value
-			DBG.updateDebugPanel()
-		end,
-	})
+	toggle(DebugTab, "Stage log", nil, function()
+		return DBG.stageLogOn
+	end, function(Value)
+		DBG.stageLogOn = Value
+		DBG.updateDebugPanel()
+	end)
 
-	DebugTab:Toggle({
-		Title = "Database log",
-		Desc = "Shows the database panel. Recording needs this on or Database always log.",
-		Value = DBG.dbOn,
-		Callback = function(Value)
-			DBG.dbOn = Value
-			DBG.updateDatabasePanel()
-		end,
-	})
+	toggle(DebugTab, "Database log", "Shows the database panel. Recording needs this on or Database always log.", function()
+		return DBG.dbOn
+	end, function(Value)
+		DBG.dbOn = Value
+		DBG.updateDatabasePanel()
+	end)
 
-	DebugTab:Toggle({
-		Title = "Database always log",
-		Desc = "Records items even when the Database log is off.",
-		Value = DBG.dbAlways,
-		Callback = function(Value)
-			DBG.dbAlways = Value
-		end,
-	})
+	toggle(DebugTab, "Database always log", "Records items even when the Database log is off.", function()
+		return DBG.dbAlways
+	end, function(Value)
+		DBG.dbAlways = Value
+	end)
 
 	multiDropdown(
 		DebugTab,
@@ -4197,6 +4184,8 @@ local function buildUI()
 end
 
 buildUI()
+DBG.updateDebugPanel()
+DBG.updateDatabasePanel()
 
 setInvisible(invisibleOn)
 setHideStones(hideStonesOn)
