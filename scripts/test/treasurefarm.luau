@@ -1,5 +1,4 @@
 local scriptUrl = "https://raw.githubusercontent.com/broketoe123/General/refs/heads/main/scripts/test/treasurefarm.luau"
-
 local WindUI = loadstring(game:HttpGet("https://github.com/Footagesus/WindUI/releases/latest/download/main.lua"))()
 
 local Window = WindUI:CreateWindow({
@@ -522,6 +521,7 @@ local function writeConfig(name)
 			AutoClickTrain = Ext.autoClick,
 			AutoRejoin = Ext.autoRejoin,
 			AutoExecute = Ext.autoExec,
+			LastRejoin = Ext.lastRejoin or 0,
 			AutoFarm = Ext.autoRejoin and autoFarmEnabled or false,
 			AutoUseMachine = Ext.autoRejoin and autoUseMachine or false,
 			BlackScreen = Ext.autoRejoin and game:GetService("CoreGui"):FindFirstChild("MobileBlackScreen") ~= nil or false,
@@ -643,6 +643,7 @@ local function loadSettings(name)
 			Ext[field] = data[key]
 		end
 	end
+	Ext.lastRejoin = tonumber(data.LastRejoin) or 0
 	Ext.resume = {
 		AutoFarm = data.AutoFarm == true,
 		AutoUseMachine = data.AutoUseMachine == true,
@@ -1169,6 +1170,41 @@ function DBG.makeScreenGui(name)
 	return gui
 end
 
+function Store.notify(title, content)
+	pcall(function()
+		WindUI:Notify({ Title = title, Content = content, Duration = 3 })
+	end)
+end
+
+function Store.showLoading(on, text)
+	if on and not Store.loadGui then
+		Store.loadGui = DBG.makeScreenGui("StunnedLoading")
+		Store.loadGui.IgnoreGuiInset = true
+		local block = Instance.new("TextButton")
+		block.Size = UDim2.fromScale(1, 1)
+		block.BackgroundColor3 = Color3.new(0, 0, 0)
+		block.BackgroundTransparency = 0.45
+		block.AutoButtonColor = false
+		block.Text = ""
+		block.Parent = Store.loadGui
+		Store.loadLabel = Instance.new("TextLabel")
+		Store.loadLabel.AnchorPoint = Vector2.new(0.5, 0.5)
+		Store.loadLabel.Position = UDim2.fromScale(0.5, 0.5)
+		Store.loadLabel.Size = UDim2.fromOffset(320, 40)
+		Store.loadLabel.BackgroundTransparency = 1
+		Store.loadLabel.TextColor3 = Color3.new(1, 1, 1)
+		Store.loadLabel.Font = Enum.Font.GothamBold
+		Store.loadLabel.TextSize = 20
+		Store.loadLabel.Parent = Store.loadGui
+	end
+	if Store.loadGui then
+		Store.loadGui.Enabled = on
+		if on and text then
+			Store.loadLabel.Text = text
+		end
+	end
+end
+
 function DBG.makeHeader(parent, text)
 	local header = Instance.new("TextLabel")
 	header.Size = UDim2.new(1, 0, 0, 18)
@@ -1351,9 +1387,11 @@ end
 
 function DBG.dbTotal()
 	local total = 0
-	for _, byMut in pairs(DBG.dbData) do
-		for _, cellData in pairs(byMut) do
-			total += cellData.count
+	for item, byMut in pairs(DBG.dbData) do
+		for mut, cellData in pairs(byMut) do
+			if DBG.dbVisible(item, mut) then
+				total += cellData.count
+			end
 		end
 	end
 	return total
@@ -1374,7 +1412,8 @@ function DBG.refreshDatabase()
 		l.Size = UDim2.new(0, W, 0, H)
 		l.Position = UDim2.new(0, x, 0, y)
 		l.BackgroundColor3 = Color3.new(1, 1, 1)
-		l.BorderSizePixel = 0
+		l.BorderSizePixel = 2
+		l.BorderColor3 = Color3.new(0, 0, 0)
 		l.TextColor3 = Color3.new(0, 0, 0)
 		l.Font = Enum.Font.Code
 		l.TextSize = 11
@@ -1386,7 +1425,7 @@ function DBG.refreshDatabase()
 	local items, muts = DBG.dbLists()
 	DBG.dbItems, DBG.dbMuts = items, muts
 	DBG.dbCells = {}
-	DBG.dbTotalLabel = cell(0, 0, "Total: " .. DBG.dbTotal())
+	DBG.dbTotalLabel = cell(0, 0, DBG.dbTotal() .. " collected")
 	for i, item in ipairs(items) do
 		cell(i * W, 0, item)
 	end
@@ -1397,7 +1436,8 @@ function DBG.refreshDatabase()
 			btn.Size = UDim2.new(0, W, 0, H)
 			btn.Position = UDim2.new(0, i * W, 0, j * H)
 			btn.BackgroundColor3 = Color3.new(1, 1, 1)
-			btn.BorderSizePixel = 0
+			btn.BorderSizePixel = 1
+			btn.BorderColor3 = Color3.new(0, 0, 0)
 			btn.Font = Enum.Font.Code
 			btn.TextSize = 11
 			local data = DBG.dbData[item] and DBG.dbData[item][mut]
@@ -1472,7 +1512,7 @@ function DBG.recordCollected(e)
 		btn.Text = tostring(cellData.count)
 		btn.TextColor3 = Color3.new(0, 0, 0)
 		if DBG.dbTotalLabel then
-			DBG.dbTotalLabel.Text = "Total: " .. DBG.dbTotal()
+			DBG.dbTotalLabel.Text = DBG.dbTotal() .. " collected"
 		end
 	else
 		DBG.refreshDatabase()
@@ -3207,9 +3247,8 @@ do
 			return
 		end
 		Ext.rejoining = true
-		if Store.autoSave then
-			writeConfig(Store.name)
-		end
+		Ext.lastRejoin = os.time()
+		writeConfig(Store.name)
 		if not Ext.rejoinQueued then
 			Ext.rejoinQueued = true
 			Ext.queueLoader(false)
@@ -3233,7 +3272,9 @@ do
 	end
 
 	function Ext.restore()
-		if not (Ext.autoRejoin and Ext.resume) then
+		local elapsed = os.time() - (Ext.lastRejoin or 0)
+		local fresh = elapsed >= 0 and elapsed <= 30
+		if not (Ext.autoRejoin and Ext.resume and fresh) then
 			return
 		end
 		task.spawn(function()
@@ -3241,6 +3282,10 @@ do
 				game.Loaded:Wait()
 			end
 			task.wait(3)
+			Ext.lastRejoin = 0
+			while Store.loading do
+				task.wait(0.1)
+			end
 			for _, entry in ipairs({
 				{ "AutoUseMachine", Ext.biomeToggle },
 				{ "Black", Ext.blackToggle },
@@ -3291,12 +3336,15 @@ local function buildUI()
 			return
 		end
 		Store.loading = true
+		Store.showLoading(true, "Loading settings...")
+		Store.notify("Config", "Loading settings, please wait...")
 		task.spawn(function()
 			for _, fn in ipairs(refreshers) do
 				pcall(fn)
-				task.wait()
 			end
 			Store.loading = false
+			Store.showLoading(false)
+			Store.notify("Config", "Settings loaded")
 		end)
 	end
 
@@ -4183,6 +4231,9 @@ local function buildUI()
 	})
 end
 
+Store.loading = true
+Store.showLoading(true, "Loading settings...")
+Store.notify("Unnamed Hub", "Loading settings, please wait...")
 buildUI()
 DBG.updateDebugPanel()
 DBG.updateDatabasePanel()
@@ -4191,6 +4242,9 @@ setInvisible(invisibleOn)
 setHideStones(hideStonesOn)
 Ext.sync()
 Ext.restore()
+Store.loading = false
+Store.showLoading(false)
+Store.notify("Unnamed Hub", "Settings loaded")
 if autoFuseEnabled then
 	startFuseLoop()
 end
