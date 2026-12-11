@@ -3493,6 +3493,22 @@ local function buildUI()
 		return type(entry) == "table" and type(entry.DisplayName) == "string" and entry.DisplayName or tostring(key)
 	end
 
+	local function slotIssue(slot)
+		local item = slot.Item
+		if item then
+			if isBlacklistedKey(item.Key) then
+				return "Blacklisted Item"
+			end
+			local variant = item.Variant or "Normal"
+			if variant:lower() ~= "normal" and blacklistMutations[variant] == true then
+				return "Ignored " .. variant
+			end
+		elseif slot.Key ~= nil and isBlacklistedKey(slot.Key) then
+			return "Blacklisted Item"
+		end
+		return nil
+	end
+
 	local function planRows(plan)
 		local rows, byId = {}, {}
 		local filled, total = 0, 0
@@ -3501,13 +3517,19 @@ local function buildUI()
 			local id = tostring(slot.Key) .. "|" .. star
 			local row = byId[id]
 			if not row then
-				row = { name = treasureNameOfKey(slot.Key), star = star, need = 0, have = 0 }
+				row = { name = treasureNameOfKey(slot.Key), star = star, need = 0, have = 0, notes = {}, noteSeen = {} }
 				byId[id] = row
 				table.insert(rows, row)
 			end
 			row.need += 1
 			total += 1
-			if slot.Item then
+			local issue = slotIssue(slot)
+			if issue then
+				if not row.noteSeen[issue] then
+					row.noteSeen[issue] = true
+					table.insert(row.notes, issue)
+				end
+			elseif slot.Item then
 				row.have += 1
 				filled += 1
 			end
@@ -3517,7 +3539,11 @@ local function buildUI()
 
 	local function addRows(lines, rows, indent)
 		for _, row in ipairs(rows) do
-			table.insert(lines, indent .. row.name .. " " .. row.star .. " star: " .. row.have .. "/" .. row.need)
+			local line = indent .. row.name .. " " .. row.star .. " star: " .. row.have .. "/" .. row.need
+			if row.notes and #row.notes > 0 then
+				line = line .. " (" .. table.concat(row.notes, ", ") .. ")"
+			end
+			table.insert(lines, line)
 		end
 	end
 
@@ -3836,7 +3862,7 @@ local function buildUI()
 					table.insert(lines, biome .. ": no data")
 				else
 					local rows, filled, total = planRows(plan)
-					table.insert(lines, biome .. " (" .. filled .. "/" .. total .. ")" .. (plan.Ready and " Ready" or ""))
+					table.insert(lines, biome .. " (" .. filled .. "/" .. total .. ")" .. ((plan.Ready and filled == total) and " Ready" or ""))
 					addRows(lines, rows, "  ")
 				end
 			end
@@ -4260,4 +4286,3 @@ end
 if autoMergeRelic then
 	startRelicMergeLoop()
 end
-
