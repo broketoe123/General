@@ -86,6 +86,72 @@ local VariantData = findModule({ "variants", "variant", "treasurevariants", "var
 local RarityModule = findModule({ "rarities", "rarity", "raritydata", "tiers", "tierdata" })
 local IndexModule = findModule({ "index", "indexdata" })
 
+do
+	local function requirePath(fn)
+		return function()
+			local ok, v = pcall(fn)
+			return ok and v ~= nil
+		end
+	end
+
+	local checks = {
+		{ "Treasures", function() return type(TreasureData) == "table" and type(TreasureData.Items) == "table" end },
+		{ "Variants", function() return type(VariantData) == "table" end },
+		{ "Rarities", function() return type(RarityModule) == "table" end },
+		{ "Index.FullBoost", function() return type(IndexModule) == "table" and type(IndexModule.FullBoost) == "table" end },
+		{ "Stones", function() return type(Stones) == "table" end },
+		{ "Relics", requirePath(function() return require(ReplicatedStorage.Shared.Data.Relics) end) },
+		{ "BiomeUtils", requirePath(function() return require(ReplicatedStorage.Shared.Modules.BiomeUtils) end) },
+		{ "CraftingSelection", requirePath(function() return require(ReplicatedStorage.Shared.Modules.CraftingSelection) end) },
+		{ "CraftingUtils", requirePath(function() return require(ReplicatedStorage.Shared.Modules.CraftingUtils) end) },
+		{ "CraftingJobs", requirePath(function() return require(ReplicatedStorage.Shared.Modules.CraftingJobs) end) },
+		{ "UpgradeUtils", requirePath(function() return require(ReplicatedStorage.Shared.Modules.UpgradeUtils) end) },
+		{ "DataAggregation", requirePath(function() return require(LP.PlayerScripts.ClientModules.DataAggregation) end) },
+	}
+
+	local function missingList()
+		local miss = {}
+		for _, c in ipairs(checks) do
+			local ok, res = pcall(c[2])
+			if not (ok and res) then
+				table.insert(miss, c[1])
+			end
+		end
+		return miss
+	end
+
+	-- Cho game load tối đa 20s trước khi từ chối
+	local deadline = os.clock() + 20
+	local miss = missingList()
+	while #miss > 0 and os.clock() < deadline do
+		task.wait(1)
+		TreasureData = TreasureData and type(TreasureData.Items) == "table" and TreasureData
+			or findModule({ "treasures", "treasure", "treasuredata", "treasureitems" })
+		VariantData = VariantData or findModule({ "variants", "variant", "treasurevariants", "variantdata", "mutations" })
+		RarityModule = RarityModule or findModule({ "rarities", "rarity", "raritydata", "tiers", "tierdata" })
+		IndexModule = IndexModule or findModule({ "index", "indexdata" })
+		if not Stones then
+			pcall(function()
+				Stones = require(ReplicatedStorage.Shared.Data.Stones)
+			end)
+		end
+		miss = missingList()
+	end
+
+	if #miss > 0 then
+		local msg = "Missing modules: " .. table.concat(miss, ", ") .. ". Script stopped, settings untouched."
+		warn("[Unnamed Hub] " .. msg)
+		pcall(function()
+			WindUI:Notify({ Title = "Script refused to run", Content = msg, Duration = 15 })
+		end)
+		task.wait(0.5)
+		pcall(function()
+			Window:Destroy()
+		end)
+		do return end
+	end
+end
+
 local RARITY_LIST = {}
 local RARITY_ORDER = {}
 
@@ -3315,10 +3381,667 @@ do
 	end
 end
 
+-- ================= TRADE =================
+local Trade = {}
+
+Trade.exclusive = { ["Chinese Lion"] = 1.1, ["Infinity Skull"] = 1.7 }
+Trade.fixed = { ["Infinity Skull"] = 600, ["Chinese Lion"] = 200 } -- 6x và 2x Rainbow Freddy 0★
+-- Mốc RAP Rainbow 0★: Freddy = 100, Pyramid = Freddy / 27 (27 Pyramid 0★ = 1 Freddy)
+Trade.ANCHOR_HI = { name = "Freddy", rap = 100 }
+Trade.ANCHOR_LO = { name = "Pyramid", rap = 100 / 27 }
+Trade.rap = {} -- RAP Rainbow 0★ của từng item (tự tính)
+Trade.ovr = {} -- RAP Rainbow 0★ do bạn gõ "Item = số"
+Trade.giveText, Trade.getText, Trade.bestText = "", "", ""
+Trade.inventory = {}
+Trade.itemAlias, Trade.itemAmbiguous = {}, {}
+Trade.mutAlias, Trade.mutAmbiguous = {}, {}
+
+local function normKey(s)
+	return (tostring(s):lower():gsub("[%s%p]", ""))
+end
+
+Trade.STOP = { of = true, the = true, a = true }
+
+-- Viết tắt thủ công (ưu tiên cao nhất)
+Trade.itemHand = {
+	["Infinity Skull"] = { "IS", "Inf", "Infinity", "InfSkull", "Inf Skull" },
+	["Chinese Lion"] = { "CL", "Lion", "ChLion" },
+	["Freddy"] = { "Fred", "FF" },
+	["Statue of Liberty"] = { "SoL", "SL", "Statue", "Liberty" },
+	["Domino Crown"] = { "DC", "Domino" },
+	["Death Scythe"] = { "DS", "Scythe" },
+	["Hero Sword"] = { "HS", "Hero" },
+	["War Hammer"] = { "WH", "Hammer" },
+	["Pop Cat"] = { "PC", "Pop" },
+	["Greek Temple"] = { "GT", "Temple" },
+	["Ghost Ship"] = { "GS", "Ghost" },
+	["Mona Lisa"] = { "ML", "Mona" },
+	["Eiffel Tower"] = { "ET", "Eiffel" },
+	["Mage Horns"] = { "MH", "Horns" },
+	["Pyramid"] = { "Pyra", "Pyr" },
+	["Spaceship"] = { "SS", "Space" },
+	["Meteorite"] = { "Meteor", "Met" },
+	["Witches Cauldron"] = { "WC", "Cauldron" },
+	["Magic Lamp"] = { "Lamp", "ML2" },
+}
+Trade.mutHand = {
+	Rainbow = { "RB", "Rbow" },
+	Aqua = { "Aq" },
+	Galaxy = { "Gal", "Gx" },
+	Golden = { "Gold", "Gld" },
+	Diamond = { "Dia", "Dmd" },
+	Carnival = { "Carn", "Cv" },
+	Chromatic = { "Chrom", "Chr" },
+	Halloween = { "Hal", "Hw" },
+	Glitch = { "Gli", "Gl" },
+	Normal = { "Norm", "N" },
+	Lava = { "Lv" },
+}
+
+function Trade.makeAliases(names, hand)
+	local alias, ambiguous, auto = {}, {}, {}
+	for _, n in ipairs(names) do
+		alias[normKey(n)] = n
+	end
+	for target, list in pairs(hand) do
+		if alias[normKey(target)] then
+			for _, a in ipairs(list) do
+				alias[normKey(a)] = target
+			end
+		end
+	end
+	for _, n in ipairs(names) do
+		local words = {}
+		for w in n:gmatch("%S+") do
+			table.insert(words, w)
+		end
+		local ini, ini2 = "", ""
+		for _, w in ipairs(words) do
+			ini ..= w:sub(1, 1)
+			if not Trade.STOP[w:lower()] then
+				ini2 ..= w:sub(1, 1)
+			end
+		end
+		local cands = { [normKey(ini)] = true, [normKey(ini2)] = true, [normKey(n:sub(1, 3))] = true }
+		if #words > 1 then
+			cands[normKey(words[1])] = true
+		end
+		for c in pairs(cands) do
+			if #c >= 2 and not alias[c] then
+				auto[c] = auto[c] or {}
+				if not table.find(auto[c], n) then
+					table.insert(auto[c], n)
+				end
+			end
+		end
+	end
+	for c, owners in pairs(auto) do
+		if #owners == 1 then
+			alias[c] = owners[1]
+		else
+			ambiguous[c] = owners
+		end
+	end
+	return alias, ambiguous
+end
+
+function Trade.setup()
+	local items, seen = {}, {}
+	for _, n in ipairs(TREASURE_LIST) do
+		if not seen[n] then
+			seen[n] = true
+			table.insert(items, n)
+		end
+	end
+	for n in pairs(Trade.exclusive) do
+		if not seen[n] then
+			seen[n] = true
+			table.insert(items, n)
+		end
+	end
+	local muts, seenM = { "Normal" }, { Normal = true }
+	for _, n in ipairs(MUTATION_LIST) do
+		if not seenM[n] then
+			seenM[n] = true
+			table.insert(muts, n)
+		end
+	end
+	Trade.itemAlias, Trade.itemAmbiguous = Trade.makeAliases(items, Trade.itemHand)
+	Trade.mutAlias, Trade.mutAmbiguous = Trade.makeAliases(muts, Trade.mutHand)
+end
+Trade.setup()
+
+function Trade.baseOf(name)
+	local b = TREASURE_BASE[name]
+	return type(b) == "number" and b > 0 and b or nil
+end
+
+function Trade.mutMulti(mut)
+	if mut == "Normal" then
+		return 1
+	end
+	return MUTATION_MULTI[mut] or 1
+end
+
+-- Hệ số RAP của mutation so với Normal: Normal = 1, còn lại = 10 x luck multi
+-- (Rainbow 3.5 -> 35 lần Normal, Aqua 3.7 -> 37 lần Normal)
+function Trade.mutFactor(mut)
+	if mut == "Normal" then
+		return 1
+	end
+	return 10 * Trade.mutMulti(mut)
+end
+
+function Trade.num(n)
+	local s = string.format(n < 0.1 and "%.4f" or "%.2f", n):gsub("%.?0+$", "")
+	return s == "" and "0" or s
+end
+
+-- RAP tự tính (Rainbow 0★), 3 đoạn, giữ mốc Freddy = 100 và Pyramid = 100/27:
+--  * luck <= Pyramid : giảm theo bình phương  RAP = RAP_Pyramid * (luck / luck_Pyramid)^2
+--  * Pyramid..Freddy : cấp số nhân qua 2 mốc  RAP = 100 * exp(k * (luck - luck_Freddy))
+--  * luck >= Freddy  : tuyến tính, món luck cao nhất = TOP_RAP (thấp hơn Infinity Skull = 600)
+-- Mutation: Normal = 1, còn lại = 10 x multi (Rainbow 35, Aqua 37).
+Trade.TOP_RAP = 500
+Trade.LOW_POWER = 2
+
+function Trade.autoRap()
+	table.clear(Trade.rap)
+	local hi, lo = Trade.ANCHOR_HI, Trade.ANCHOR_LO
+	local lHi, lLo = Trade.baseOf(hi.name), Trade.baseOf(lo.name)
+	if not (lHi and lLo and lHi ~= lLo) then
+		return "RAP: anchors " .. hi.name .. "/" .. lo.name .. " not found in module"
+	end
+	local maxLuck = lHi
+	for _, name in ipairs(TREASURE_LIST) do
+		local base = Trade.baseOf(name)
+		if base and not Trade.exclusive[name] and base > maxLuck then
+			maxLuck = base
+		end
+	end
+	local k = math.log(hi.rap / lo.rap) / (lHi - lLo)
+	local slope = maxLuck > lHi and (Trade.TOP_RAP - hi.rap) / (maxLuck - lHi) or 0
+	local count = 0
+	for _, name in ipairs(TREASURE_LIST) do
+		local base = Trade.baseOf(name)
+		if base and not Trade.exclusive[name] then
+			local v
+			if base >= lHi then
+				v = hi.rap + slope * (base - lHi)
+			elseif base >= lLo then
+				v = hi.rap * math.exp(k * (base - lHi))
+			else
+				v = lo.rap * (base / lLo) ^ Trade.LOW_POWER
+			end
+			Trade.rap[name] = math.max(0.001, v)
+			count += 1
+		end
+	end
+	return "RAP computed for " .. count .. " items"
+end
+
+-- "2x Rainbow Freddy 1★"  (& * ★ "star" đều tính là star; hỗ trợ viết tắt: 2x RB Fred 1&, IS, ...)
+function Trade.parseEntry(text)
+	local s = tostring(text):gsub("★", "*"):gsub("&", "*"):gsub("(%d)%s*[Ss][Tt][Aa][Rr][Ss]?%s*$", "%1*")
+	s = s:gsub("^%s+", ""):gsub("%s+$", "")
+	if s == "" then
+		return nil, nil
+	end
+	local count = 1
+	local c, rest = s:match("^(%d+)%s*[xX]%s+(.+)$")
+	if c then
+		count, s = tonumber(c), rest
+	end
+	local star = 0
+	local body, st = s:match("^(.-)%s*(%d)%s*%*$")
+	if body then
+		star, s = tonumber(st), body
+	end
+	if star > 5 then
+		return nil, "Star > 5: " .. text
+	end
+	local mut = "Normal"
+	local key = normKey(s)
+	local name = Trade.itemAlias[key]
+	if not name then
+		local first, rem = s:match("^(%S+)%s+(.+)$")
+		if first then
+			local fk = normKey(first)
+			local m = Trade.mutAlias[fk]
+			if m then
+				mut, key = m, normKey(rem)
+				name = Trade.itemAlias[key]
+			elseif Trade.mutAmbiguous[fk] then
+				return nil, "Ambiguous mutation '" .. first .. "': " .. table.concat(Trade.mutAmbiguous[fk], ", ")
+			end
+		end
+	end
+	if not name then
+		if Trade.itemAmbiguous[key] then
+			return nil, "Ambiguous '" .. s .. "': " .. table.concat(Trade.itemAmbiguous[key], ", ")
+		end
+		return nil, "Unknown item: " .. s
+	end
+	if Trade.exclusive[name] then
+		mut, star = "Normal", 0
+	end
+	return { name = name, mut = mut, star = star, count = count }
+end
+
+-- Cho phép "Chinese Lion = 250" để tự đặt giá (điểm) cho món chưa có RAP
+function Trade.parseList(text)
+	local list, errs = {}, {}
+	for part in tostring(text):gmatch("[^%+,]+") do
+		local lhs, rhs = part:match("^(.-)=(.+)$")
+		local e, err = Trade.parseEntry(lhs or part)
+		if e then
+			local v = rhs and (tonumber(rhs) or parseNumber(rhs))
+			if v then
+				if Trade.exclusive[e.name] then
+					Trade.fixed[e.name] = v
+				else
+					Trade.ovr[e.name] = v / (Trade.mutFactor(e.mut) / Trade.mutFactor("Rainbow")) / 3 ^ e.star
+				end
+			end
+			table.insert(list, e)
+		elseif err then
+			table.insert(errs, err)
+		end
+	end
+	return list, errs
+end
+
+function Trade.points(e)
+	if Trade.fixed[e.name] then
+		return Trade.fixed[e.name]
+	end
+	local r = Trade.ovr[e.name] or Trade.rap[e.name]
+	if not r then
+		return nil
+	end
+	return r * Trade.mutFactor(e.mut) / Trade.mutFactor("Rainbow") * 3 ^ e.star
+end
+
+function Trade.luckOf(e, best)
+	local ex = Trade.exclusive[e.name]
+	if ex then
+		return best and best * ex or nil
+	end
+	local base = Trade.baseOf(e.name)
+	if not base then
+		return nil
+	end
+	return base * Trade.mutMulti(e.mut) * 1.5 ^ e.star
+end
+
+function Trade.label(e)
+	local s = (e.count and e.count > 1) and (e.count .. "x ") or ""
+	if not Trade.exclusive[e.name] then
+		if e.mut ~= "Normal" then
+			s ..= e.mut .. " "
+		end
+		return s .. e.name .. " " .. e.star .. "★"
+	end
+	return s .. e.name
+end
+
+function Trade.nameOfKey(key)
+	local items = type(TreasureData) == "table" and TreasureData.Items
+	local alias = type(TreasureData) == "table" and TreasureData.KeyAliases
+	local entry = items and (items[key] or (alias and alias[key] and items[alias[key]]))
+	if type(entry) == "table" and type(entry.DisplayName) == "string" then
+		return entry.DisplayName, entry
+	end
+	return nil
+end
+
+function Trade.readInventory()
+	local data = getData()
+	if not data then
+		return nil
+	end
+	local groups, list = {}, {}
+	for _, it in pairs(data.Inventory or {}) do
+		if type(it) == "table" and it.Key ~= nil then
+			local name = Trade.nameOfKey(it.Key)
+			if name then
+				local mut = (type(it.Variant) == "string" and it.Variant ~= "") and it.Variant or "Normal"
+				local star = it.StarLevel or 0
+				if Trade.exclusive[name] then
+					mut, star = "Normal", 0
+				end
+				local id = name .. "|" .. mut .. "|" .. star
+				local g = groups[id]
+				if not g then
+					g = { name = name, mut = mut, star = star, count = 0, locked = 0 }
+					groups[id] = g
+					table.insert(list, g)
+				end
+				g.count += 1
+				if it.IsFavorite or it.UUID == data.EquippedPrimaryUUID then
+					g.locked += 1
+				end
+			end
+		end
+	end
+	Trade.inventory = list
+	return list
+end
+
+function Trade.autoBest()
+	local data = getData()
+	if not data then
+		return nil
+	end
+	local best = 0
+	for _, it in pairs(data.Inventory or {}) do
+		if type(it) == "table" and it.Key ~= nil then
+			local name = Trade.nameOfKey(it.Key)
+			local base = name and not Trade.exclusive[name] and Trade.baseOf(name)
+			if base then
+				local l = base * Trade.mutMulti(it.Variant or "Normal") * 1.5 ^ (it.StarLevel or 0)
+				best = math.max(best, l)
+			end
+		end
+	end
+	return best > 0 and best or nil
+end
+
+function Trade.getBest()
+	if Trade.bestText ~= "" then
+		local list = Trade.parseList(Trade.bestText)
+		local top = 0
+		for _, e in ipairs(list) do
+			local l = not Trade.exclusive[e.name] and Trade.luckOf(e)
+			if l then
+				top = math.max(top, l)
+			end
+		end
+		if top > 0 then
+			return top, "typed"
+		end
+	end
+	local auto = Trade.autoBest()
+	if auto then
+		return auto, "inventory"
+	end
+	return nil
+end
+
+function Trade.side(list, best)
+	local lines, pts, luck = {}, 0, 0
+	local missing, needBest = {}, false
+	for _, e in ipairs(list) do
+		local p = Trade.points(e)
+		local l = Trade.luckOf(e, best)
+		local parts = {}
+		if p then
+			pts += p * e.count
+			table.insert(parts, Trade.num(p * e.count) .. " pts")
+		else
+			table.insert(missing, Trade.label({ name = e.name, mut = e.mut, star = e.star, count = 1 }))
+			table.insert(parts, "? pts")
+		end
+		if l then
+			luck += l * e.count
+			table.insert(parts, fmtNum(l * e.count) .. " luck")
+		elseif Trade.exclusive[e.name] then
+			needBest = true
+			table.insert(parts, "? luck")
+		end
+		table.insert(lines, "  " .. Trade.label(e) .. " — " .. table.concat(parts, " | "))
+	end
+	return lines, pts, luck, missing, needBest
+end
+
+function Trade.verdict(give, get)
+	local diff = (get - give) / give * 100
+	local v = diff > 5 and "W" or (diff < -5 and "L" or "F (Fair)")
+	return v, diff
+end
+
+function Trade.check()
+	local give, e1 = Trade.parseList(Trade.giveText)
+	local get, e2 = Trade.parseList(Trade.getText)
+	local errs = {}
+	for _, e in ipairs(e1) do table.insert(errs, e) end
+	for _, e in ipairs(e2) do table.insert(errs, e) end
+	if #errs > 0 then
+		return "Cannot read:\n  " .. table.concat(errs, "\n  ")
+	end
+	if #give == 0 or #get == 0 then
+		return "Enter both Give and Get. Example: RB Fred 1& + 2x Aq Pyra 3&"
+	end
+	local best, src = Trade.getBest()
+	local gl, gp, gluck, gm, gb = Trade.side(give, best)
+	local rl, rp, rluck, rm, rb = Trade.side(get, best)
+	local out = { "GIVE:" }
+	for _, l in ipairs(gl) do table.insert(out, l) end
+	table.insert(out, "GET:")
+	for _, l in ipairs(rl) do table.insert(out, l) end
+	local missing = {}
+	for _, m in ipairs(gm) do table.insert(missing, m) end
+	for _, m in ipairs(rm) do table.insert(missing, m) end
+	if #missing > 0 then
+		table.insert(out, "")
+		table.insert(out, "No rate yet. Type it like \"Chinese Lion = 250\" in Give/Get:")
+		for _, m in ipairs(missing) do table.insert(out, "  " .. m) end
+		return table.concat(out, "\n")
+	end
+	table.insert(out, "")
+	table.insert(out, "Give: " .. Trade.num(gp) .. " pts | " .. fmtNum(gluck) .. " luck")
+	table.insert(out, "Get: " .. Trade.num(rp) .. " pts | " .. fmtNum(rluck) .. " luck")
+	if gb or rb then
+		table.insert(out, "Need Best for exclusive luck. Enter Best item (e.g. Aq PC 2&).")
+	elseif best then
+		table.insert(out, "Best = " .. fmtNum(best) .. " luck (" .. src .. ")")
+	end
+	if gp <= 0 then
+		table.insert(out, "Give has 0 pts.")
+		return table.concat(out, "\n")
+	end
+	local v, diff = Trade.verdict(gp, rp)
+	table.insert(out, string.format("Result: %s  (%+.2f%%)", v, diff))
+	return table.concat(out, "\n")
+end
+
+function Trade.inventoryText()
+	local list = Trade.readInventory()
+	if not list then
+		return "Cannot read inventory."
+	end
+	if #list == 0 then
+		return "Inventory is empty."
+	end
+	local total, pieces = 0, 0
+	for _, g in ipairs(list) do
+		g.p = Trade.points(g)
+		pieces += g.count
+		if g.p then
+			total += g.p * g.count
+		end
+	end
+	table.sort(list, function(a, b)
+		local x, y = a.p or -1, b.p or -1
+		if x ~= y then
+			return x > y
+		end
+		return a.name < b.name
+	end)
+	local best = Trade.autoBest()
+	local lines = { string.format("%d items (%d kinds) | total %s pts%s", pieces, #list, Trade.num(total), best and (" | best " .. fmtNum(best) .. " luck") or "") }
+	for _, g in ipairs(list) do
+		local line = Trade.label(g) .. " — " .. (g.p and (Trade.num(g.p * g.count) .. " pts") or "? pts")
+		if g.locked > 0 then
+			line ..= " (locked " .. g.locked .. ")"
+		end
+		table.insert(lines, line)
+	end
+	return table.concat(lines, "\n")
+end
+
+-- Gợi ý: từ inventory (bỏ món favorite/đang cầm), tìm bộ Give có tổng pts gần Get nhất
+-- và không bị L (Get >= 95% Give). Cần nhập Get trước.
+function Trade.suggest()
+	local list = Trade.readInventory()
+	if not list then
+		return "Cannot read inventory."
+	end
+	local get, errs = Trade.parseList(Trade.getText)
+	if #errs > 0 then
+		return "Cannot read Get:\n  " .. table.concat(errs, "\n  ")
+	end
+	if #get == 0 then
+		return "Enter what you want in Get first."
+	end
+	local _, target, _, missing = Trade.side(get, nil)
+	if #missing > 0 or target <= 0 then
+		return "No rate for: " .. table.concat(missing, ", ")
+	end
+	local stacks = {}
+	for _, g in ipairs(list) do
+		local p = Trade.points(g)
+		local avail = g.count - g.locked
+		if p and p > 0 and avail > 0 then
+			table.insert(stacks, { e = g, p = p, avail = avail })
+		end
+	end
+	table.sort(stacks, function(a, b)
+		return a.p > b.p
+	end)
+	if #stacks == 0 then
+		return "No tradable items in inventory."
+	end
+	local results, nodes = {}, 0
+	local limit = target / 0.95
+	local function keep(cand)
+		table.insert(results, cand)
+		table.sort(results, function(a, b)
+			if a.err ~= b.err then
+				return a.err < b.err
+			end
+			return a.n < b.n
+		end)
+		while #results > 3 do
+			table.remove(results)
+		end
+	end
+	local chosen = {}
+	local function dfs(i, total, n)
+		nodes += 1
+		if nodes > 30000 then
+			return
+		end
+		if total > 0 then
+			local snapshot = {}
+			for k, c in ipairs(chosen) do
+				snapshot[k] = c
+			end
+			keep({ err = math.abs(total - target), total = total, n = n, items = snapshot })
+		end
+		if n >= 6 then
+			return
+		end
+		for j = i, #stacks do
+			local s = stacks[j]
+			for c = 1, math.min(s.avail, 6 - n) do
+				local t = total + s.p * c
+				if t > limit then
+					break
+				end
+				table.insert(chosen, { s = s, c = c })
+				dfs(j + 1, t, n + c)
+				table.remove(chosen)
+			end
+		end
+	end
+	dfs(1, 0, 0)
+	if #results == 0 then
+		return "No combination of your items fits " .. Trade.num(target) .. " pts."
+	end
+	local lines = { "Target (Get): " .. Trade.num(target) .. " pts" }
+	for idx, r in ipairs(results) do
+		local names = {}
+		for _, c in ipairs(r.items) do
+			table.insert(names, Trade.label({ name = c.s.e.name, mut = c.s.e.mut, star = c.s.e.star, count = c.c }))
+		end
+		local v, diff = Trade.verdict(r.total, target)
+		table.insert(lines, string.format("%d) Give %s = %s pts → %s (%+.2f%%)", idx, table.concat(names, " + "), Trade.num(r.total), v, diff))
+	end
+	return table.concat(lines, "\n")
+end
+
+function Trade.build(TradeTab)
+	Trade.autoRap()
+	local result = TradeTab:Paragraph({ Title = "Result", Desc = "Enter Give and Get." })
+	local function refresh()
+		if Trade.giveText ~= "" and Trade.getText ~= "" then
+			pcall(function()
+				result:SetDesc(Trade.check())
+			end)
+		end
+	end
+
+	TradeTab:Input({
+		Title = "Give",
+		Desc = "Ex: RB Fred 1& + 2x Aq Pyra 3&   (RB=Rainbow, IS=Infinity Skull, & or * = star, no mutation = Normal)",
+		Value = "",
+		Callback = function(Value)
+			Trade.giveText = tostring(Value)
+			refresh()
+		end,
+	})
+
+	TradeTab:Input({
+		Title = "Get",
+		Desc = "Same format as Give. Add \"= points\" to set a price, ex: Chinese Lion = 250.",
+		Value = "",
+		Callback = function(Value)
+			Trade.getText = tostring(Value)
+			refresh()
+		end,
+	})
+
+	TradeTab:Input({
+		Title = "Best (optional)",
+		Desc = "Your best non-exclusive item. Empty = auto from inventory. Used for exclusive luck.",
+		Value = "",
+		Callback = function(Value)
+			Trade.bestText = tostring(Value)
+			refresh()
+		end,
+	})
+
+	TradeTab:Section({ Title = "Inventory" })
+
+	local invPanel = TradeTab:Paragraph({ Title = "Inventory", Desc = "Press Get Inventory items." })
+	TradeTab:Button({
+		Title = "Get Inventory items",
+		Callback = function()
+			pcall(function()
+				invPanel:SetDesc(Trade.inventoryText())
+			end)
+		end,
+	})
+
+	local sugPanel = TradeTab:Paragraph({ Title = "Suggested trade", Desc = "Fill Get, then press the button." })
+	TradeTab:Button({
+		Title = "Suggest best trade from inventory",
+		Desc = "Finds what to Give (not favorite/equipped) to match Get without an L.",
+		Callback = function()
+			pcall(function()
+				sugPanel:SetDesc(Trade.suggest())
+			end)
+		end,
+	})
+end
+-- ================= END TRADE =================
+
 local function buildUI()
 	local FarmTab = Window:Tab({ Title = "Farm", Icon = "pickaxe" })
 	local MiscTab = Window:Tab({ Title = "Misc", Icon = "sliders-horizontal" })
 	local TrainTab = Window:Tab({ Title = "Training", Icon = "dumbbell" })
+	local TradeTab = Window:Tab({ Title = "Trading", Icon = "repeat" })
 	local TreasuresTab = Window:Tab({ Title = "Treasures", Icon = "gem" })
 	local RelicsTab = Window:Tab({ Title = "Relics", Icon = "award" })
 	local PlayerTab = Window:Tab({ Title = "LocalPlayer", Icon = "user" })
@@ -4194,6 +4917,7 @@ local function buildUI()
 	buildRelicsTab()
 	buildPlayerTab()
 	buildConfigTab()
+	Trade.build(TradeTab)
 
 	toggle(DebugTab, "Item collect log", nil, function()
 		return DBG.collectLogOn
