@@ -3339,7 +3339,7 @@ do
 
 	function Ext.restore()
 		local elapsed = os.time() - (Ext.lastRejoin or 0)
-		local fresh = elapsed >= 0 and elapsed <= 30
+		local fresh = elapsed >= 0 and elapsed <= 600
 		if not (Ext.autoRejoin and Ext.resume and fresh) then
 			return
 		end
@@ -3347,7 +3347,7 @@ do
 			if not game:IsLoaded() then
 				game.Loaded:Wait()
 			end
-			task.wait(3)
+			task.wait(.1)
 			Ext.lastRejoin = 0
 			while Store.loading do
 				task.wait(0.1)
