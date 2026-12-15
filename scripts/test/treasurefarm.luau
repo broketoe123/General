@@ -362,6 +362,20 @@ local keepBiomeStar = true
 local minBaseItem = nil
 local blacklistTreasures = {}
 local blacklistMutations = {}
+local holdSaveAmount = 1
+local farmBlacklistMutations = {}
+do
+	local lowerToName = {}
+	for name in pairs(MUTATION_ORDER) do
+		lowerToName[name:lower()] = name
+	end
+	for _, n in ipairs({ "Gold", "Diamond", "Galaxy", "Halloween", "Chromatic", "Glitch" }) do
+		local real = lowerToName[n:lower()] or (next(MUTATION_ORDER) == nil and n or nil)
+		if real and real:lower() ~= "normal" then
+			farmBlacklistMutations[real] = true
+		end
+	end
+end
 local autoCollectRequired = false
 local autoMergeTarget = false
 local autoUseMachine = false
@@ -553,6 +567,8 @@ local function writeConfig(name)
 			KeepBiomeStar = keepBiomeStar,
 			BlacklistTreasures = keysOf(blacklistTreasures),
 			BlacklistMutations = keysOf(blacklistMutations),
+			HoldSaveAmount = holdSaveAmount,
+			FarmBlacklistMutations = keysOf(farmBlacklistMutations),
 			MinRarity = CONFIG.MinRarity,
 			WhitelistMutations = keysOf(whitelistMutations),
 			FastFarm = CONFIG.FastFarm,
@@ -625,6 +641,12 @@ local function loadSettings(name)
 	end
 	fillSet(blacklistTreasures, data.BlacklistTreasures)
 	fillSet(blacklistMutations, data.BlacklistMutations, true)
+	if type(data.HoldSaveAmount) == "number" then
+		holdSaveAmount = math.clamp(math.floor(data.HoldSaveAmount), 1, 10)
+	end
+	if type(data.FarmBlacklistMutations) == "table" then
+		fillSet(farmBlacklistMutations, data.FarmBlacklistMutations)
+	end
 	if RARITY_ORDER[data.MinRarity] then
 		CONFIG.MinRarity = data.MinRarity
 	end
@@ -1111,6 +1133,9 @@ local function matchesBaseLuck(baseLuck)
 end
 
 local function matchesFilterOnly(item, luck, baseLuck, mutation)
+	if mutation and farmBlacklistMutations[mutation] == true then
+		return false
+	end
 	if not matchesBaseLuck(baseLuck) then
 		return false
 	end
@@ -1907,10 +1932,13 @@ local function invokeFuse(ids)
 		task.wait(0.05)
 	end
 	RT.fuseLock = true
-	local ok = pcall(function()
+	local ok
+	spawn(function()
+	 ok = pcall(function()
 		ReplicatedStorage.Shared.Packages.TypedRemote.FuseItems:InvokeServer(ids)
 	end)
-	task.wait(0.3)
+	end)
+	task.wait()
 	RT.fuseLock = false
 	return ok
 end
@@ -2619,6 +2647,9 @@ local function reservedNeeds()
 			end
 		end
 	end
+	for id in pairs(need) do
+		need[id] = holdSaveAmount
+	end
 	return need
 end
 
@@ -2662,7 +2693,7 @@ local function startFuseLoop()
 			if not ok then
 				reportError("Auto Merge", err)
 			end
-			task.wait(1)
+			task.wait()
 		end
 		RT.fuseLoopRunning = false
 	end)
@@ -4481,6 +4512,15 @@ local function buildUI()
 			mutationLabels
 		)
 
+		multiDropdown(
+			FarmTab,
+			"Mutation Blacklist",
+			"Farm Filter ignores treasures with these mutations. Does not affect Whitelist, New Index or Required items.",
+			mutationNames,
+			farmBlacklistMutations,
+			mutationLabels
+		)
+
 		numberInput("Min Luck", "Minimum luck to collect. Supports K, M, B.", function()
 			return CONFIG.MinLuck
 		end, function(parsed)
@@ -4544,6 +4584,30 @@ local function buildUI()
 			return keepBiomeStar
 		end, function(Value)
 			keepBiomeStar = Value
+		end)
+
+		local markHold
+		local holdSlider = FarmTab:Slider({
+			Title = "Hold save amounts",
+			Desc = "Exact amount of each required treasure kept from merging.",
+			Step = 1,
+			Value = {
+				Min = 1,
+				Max = 10,
+				Default = math.clamp(holdSaveAmount, 1, 10),
+			},
+			Callback = function(Value)
+				holdSaveAmount = math.clamp(math.floor(Value), 1, 10)
+				if markHold then
+					markHold()
+				end
+				saveSettings()
+			end,
+		})
+		markHold = track(function()
+			return holdSaveAmount
+		end, function(now)
+			holdSlider:Set(math.clamp(now, 1, 10))
 		end)
 
 		multiDropdown(
