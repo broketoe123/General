@@ -363,39 +363,6 @@ local minBaseItem = nil
 local blacklistTreasures = {}
 local blacklistMutations = {}
 local holdSaveAmount = 1
-local holdWhitelist = { Ultimates = true }
-local function treasureRarityOfKey(key)
-	local data = TreasureData
-	local items = type(data) == "table" and data.Items
-	local alias = type(data) == "table" and data.KeyAliases
-	local entry = items and (items[key] or (alias and alias[key] and items[alias[key]]))
-	return type(entry) == "table" and type(entry.Rarity) == "string" and entry.Rarity or ""
-end
-local function treasureNameOfKey(key)
-	local items = type(TreasureData) == "table" and TreasureData.Items
-	local entry = items and (items[key] or items[tonumber(key)])
-	return type(entry) == "table" and entry.DisplayName or tostring(key)
-end
-local function holdAllowed(key, star)
-	if star ~= 0 then
-		return false
-	end
-	if holdWhitelist.Ultimates and treasureRarityOfKey(key):lower() == "ultimate" then
-		return true
-	end
-	return holdWhitelist[treasureNameOfKey(key)] == true
-end
-local FavRemote
-pcall(function()
-	FavRemote = ReplicatedStorage.Shared.Packages.TypedRemote.ToggleFavorite
-end)
-local function setFavorite(uuid, value)
-	task.spawn(function()
-		pcall(function()
-			FavRemote:FireServer(uuid, value)
-		end)
-	end)
-end
 local farmBlacklistMutations = {}
 do
 	local lowerToName = {}
@@ -416,6 +383,7 @@ local maxStarFuse = 5
 local whitelistTreasures = {}
 local whitelistRarity = {}
 local whitelistRelics = {}
+local holdWhitelistTreasures = {}
 local autoCollectRelics = false
 local autoMergeRelic = false
 local autoUseRelicMachine = false
@@ -601,7 +569,7 @@ local function writeConfig(name)
 			BlacklistTreasures = keysOf(blacklistTreasures),
 			BlacklistMutations = keysOf(blacklistMutations),
 			HoldSaveAmount = holdSaveAmount,
-			HoldWhitelist = keysOf(holdWhitelist),
+			HoldWhitelistTreasures = keysOf(holdWhitelistTreasures),
 			FarmBlacklistMutations = keysOf(farmBlacklistMutations),
 			MinRarity = CONFIG.MinRarity,
 			WhitelistMutations = keysOf(whitelistMutations),
@@ -678,10 +646,7 @@ local function loadSettings(name)
 	if type(data.HoldSaveAmount) == "number" then
 		holdSaveAmount = math.clamp(math.floor(data.HoldSaveAmount), 1, 10)
 	end
-	if type(data.HoldWhitelist) == "table" then
-		table.clear(holdWhitelist)
-		fillSet(holdWhitelist, data.HoldWhitelist)
-	end
+	fillSet(holdWhitelistTreasures, data.HoldWhitelistTreasures)
 	if type(data.FarmBlacklistMutations) == "table" then
 		fillSet(farmBlacklistMutations, data.FarmBlacklistMutations)
 	end
@@ -1876,6 +1841,24 @@ local function variantRank(variant, favorite)
 	return rank
 end
 
+local function treasureNameOf(key)
+	if key == nil then
+		return nil
+	end
+	local items = type(TreasureData) == "table" and TreasureData.Items
+	local alias = type(TreasureData) == "table" and TreasureData.KeyAliases
+	local entry = type(items) == "table" and (items[key] or (alias and alias[key] and items[alias[key]]))
+	if type(entry) == "table" and type(entry.DisplayName) == "string" then
+		return entry.DisplayName
+	end
+	return tostring(key)
+end
+
+local function isBlacklistedMutationItem(item)
+	local variant = item.Variant or "Normal"
+	return variant:lower() ~= "normal" and blacklistMutations[variant] == true
+end
+
 local function isBlacklistedKey(key)
 	if key == nil or next(blacklistTreasures) == nil then
 		return false
@@ -2163,80 +2146,102 @@ local function closeMenu(frame, name)
 	end
 end
 
-local function isFavoriteNow(uuid)
-	local data = getData()
-	for _, it in pairs(data and data.Inventory or {}) do
-		if type(it) == "table" and it.UUID == uuid then
-			return it.IsFavorite == true
-		end
-	end
-	return false
+local function setFavoriteAsync(uuid, value)
+	task.spawn(function()
+		pcall(function()
+			ReplicatedStorage.Shared.Packages.TypedRemote.ToggleFavorite:FireServer(uuid, value)
+		end)
+	end)
 end
 
--- Inventory items the machine could pick by mistake: same Key and star as a
--- recipe slot, but carrying a blacklisted (non-Normal) mutation.
-local function favoriteCandidates(plan)
-	local found, seen = {}, {}
+local function favoriteUUIDs()
 	local data = getData()
-	if not data or type(data.Inventory) ~= "table" then
-		return found
+	if not data then
+		return nil
 	end
-	for _, slot in ipairs(plan and plan.Slots or {}) do
-		if slot.Key ~= nil then
-			for _, it in pairs(data.Inventory) do
-				local variant = type(it) == "table" and (it.Variant or "Normal") or "Normal"
-				if type(it) == "table" and it.UUID and not seen[it.UUID]
-					and tostring(it.Key) == tostring(slot.Key)
-					and (it.StarLevel or 0) == (slot.StarLevel or 0)
-					and variant:lower() ~= "normal" and blacklistMutations[variant] == true then
+	local set = {}
+	for _, it in pairs(data.Inventory or {}) do
+		if type(it) == "table" and it.UUID and it.IsFavorite then
+			set[it.UUID] = true
+		end
+	end
+	return set
+end
+
+-- Fav cac ban blacklist mutation cung ten, cung star voi mon may sap dung.
+-- Tra ve danh sach UUID do script vua fav (de khoi phuc sau) va true neu da xac nhan du fav.
+local function protectBlacklistCopies(plan)
+	if next(blacklistMutations) == nil or type(plan) ~= "table" then
+		return {}, true
+	end
+	local data = getData()
+	if not data then
+		return {}, false
+	end
+
+	local targets, seen = {}, {}
+	for _, slot in ipairs(plan.Slots or {}) do
+		local used = slot.Item
+		if type(used) == "table" and used.Key ~= nil then
+			local name = treasureNameOf(used.Key)
+			local star = used.StarLevel or 0
+			for _, it in pairs(data.Inventory or {}) do
+				if type(it) == "table" and it.UUID and it.Key ~= nil and not seen[it.UUID]
+					and (it.StarLevel or 0) == star
+					and treasureNameOf(it.Key) == name
+					and isBlacklistedMutationItem(it) then
 					seen[it.UUID] = true
-					table.insert(found, it.UUID)
+					table.insert(targets, it)
 				end
 			end
 		end
 	end
-	return found
-end
 
--- Favourite every candidate that is not already favourite, then wait until the server
--- confirms all of them. Returns the UUIDs we changed and whether confirmation arrived.
-local function favoriteBeforeMachine(plan)
-	local changed = {}
-	for _, uuid in ipairs(favoriteCandidates(plan)) do
-		if not isFavoriteNow(uuid) then
-			table.insert(changed, uuid)
-			setFavorite(uuid, true)
+	-- Chi ghi nhan nhung mon chua fav; mon da fav san thi khong dung toi
+	local toggled = {}
+	for _, it in ipairs(targets) do
+		if not it.IsFavorite then
+			table.insert(toggled, it.UUID)
+			setFavoriteAsync(it.UUID, true)
 		end
 	end
-	local deadline, lastSend = os.clock() + 6, os.clock()
-	while os.clock() < deadline do
-		local allOk = true
-		for _, uuid in ipairs(changed) do
-			if not isFavoriteNow(uuid) then
-				allOk = false
-				break
+	if #targets == 0 then
+		return toggled, true
+	end
+
+	local t0, lastSend = os.clock(), os.clock()
+	while true do
+		local favs = favoriteUUIDs()
+		if favs then
+			local allFav = true
+			for _, it in ipairs(targets) do
+				if not favs[it.UUID] then
+					allFav = false
+					break
+				end
+			end
+			if allFav then
+				return toggled, true
 			end
 		end
-		if allOk then
-			return changed, true
+		if os.clock() - t0 > 6 then
+			return toggled, false
 		end
 		if os.clock() - lastSend > 1 then
-			for _, uuid in ipairs(changed) do
-				if not isFavoriteNow(uuid) then
-					setFavorite(uuid, true)
+			lastSend = os.clock()
+			for _, uuid in ipairs(toggled) do
+				if not (favs and favs[uuid]) then
+					setFavoriteAsync(uuid, true)
 				end
 			end
-			lastSend = os.clock()
 		end
 		task.wait(0.1)
 	end
-	return changed, false
 end
 
--- Only undo what we changed; items that were already favourite stay untouched.
-local function restoreFavorites(changed)
-	for _, uuid in ipairs(changed) do
-		setFavorite(uuid, false)
+local function restoreFavorites(toggled)
+	for _, uuid in ipairs(toggled or {}) do
+		setFavoriteAsync(uuid, false)
 	end
 end
 
@@ -2245,13 +2250,13 @@ local function biomeTick(standalone)
 		return
 	end
 	RT.biomeLastTry = os.clock()
-	local chosen = nil
+	local chosen, chosenPlan = nil, nil
 	for _, name in ipairs(selectedBiomeList()) do
 		local remaining = biomeRemaining(name)
 		if not remaining or remaining <= 60 then
 			local data, recipe, plan = biomeState(name)
 			if data and recipe and plan and plan.Ready and not data.PendingFusePurchase then
-				chosen = name
+				chosen, chosenPlan = name, plan
 				break
 			end
 		end
@@ -2264,16 +2269,18 @@ local function biomeTick(standalone)
 	if not (machine and frame and getRoot()) then
 		return
 	end
-	local _, _, favPlan = biomeState(chosen)
-	local favChanged, favOk = favoriteBeforeMachine(favPlan)
-	if not favOk then
-		restoreFavorites(favChanged)
-		RT.biomeLastTry = os.clock() + 3
-		return
-	end
 	local zone = machine:FindFirstChild("Zone") or machine
 	local origin = standalone and getRoot().CFrame or CONFIG.StartCF
 	local before = biomeRemaining(chosen)
+
+	-- Fav ban blacklist truoc, doi xac nhan xong moi kich hoat may
+	local toggled, favOk = protectBlacklistCopies(chosenPlan)
+	if not favOk then
+		restoreFavorites(toggled)
+		RT.biomeLastTry = os.clock() + 7
+		return
+	end
+
 	hold(zone:GetPivot() * CFrame.new(0, 3, 0))
 	task.wait(0.4)
 	local opened = openMenu(frame, "BiomeMachine")
@@ -2299,7 +2306,8 @@ local function biomeTick(standalone)
 	if opened then
 		closeMenu(frame, "BiomeMachine")
 	end
-	restoreFavorites(favChanged)
+	-- May da chay xong, khoi phuc fav cho nhung mon script vua fav
+	restoreFavorites(toggled)
 	if success then
 		RT.biomeLastTry = os.clock() - 2
 	else
@@ -2744,39 +2752,46 @@ local function rarityAllowed(rarity)
 	return false
 end
 
-local function addNeeds(need, plan)
+local function holdAmountFor(id, key)
+	local star = tonumber(id:match("|(%d+)$"))
+	if star ~= 0 then
+		return 0
+	end
+	if next(holdWhitelistTreasures) ~= nil and not holdWhitelistTreasures[treasureNameOf(key)] then
+		return 0
+	end
+	return holdSaveAmount
+end
+
+local function addNeeds(need, plan, meta)
 	for _, slot in ipairs(plan and plan.Slots or {}) do
 		if slot.Key ~= nil then
 			local id = tostring(slot.Key) .. "|" .. (slot.StarLevel or 0)
 			need[id] = (need[id] or 0) + 1
+			meta[id] = slot.Key
 		end
 	end
 end
 
 local function reservedNeeds()
-	local need = {}
+	local need, meta = {}, {}
 	if not keepBiomeStar then
 		return need
 	end
 	for _, name in ipairs(selectedBiomeList()) do
 		local _, _, plan = biomeState(name)
-		addNeeds(need, plan)
+		addNeeds(need, plan, meta)
 	end
 	if autoCollectRelics or autoMergeRelic or autoUseRelicMachine then
 		local _, _, list = relicRecipes()
 		for _, r in ipairs(list or {}) do
 			if relicWanted(r.key) then
-				addNeeds(need, r.plan)
+				addNeeds(need, r.plan, meta)
 			end
 		end
 	end
 	for id in pairs(need) do
-		local key, star = id:match("^(.*)|(%-?%d+)$")
-		if key and holdAllowed(key, tonumber(star)) then
-			need[id] = holdSaveAmount
-		else
-			need[id] = nil
-		end
+		need[id] = holdAmountFor(id, meta[id])
 	end
 	return need
 end
@@ -3675,17 +3690,11 @@ function Trade.baseOf(name)
 	return type(b) == "number" and b > 0 and b or nil
 end
 
-local warnedMut = {}
 function Trade.mutMulti(mut)
 	if mut == "Normal" then
 		return 1
 	end
-	local m = MUTATION_MULTI[mut]
-	if not m and not warnedMut[mut] then
-		warnedMut[mut] = true
-		warn("[Trade] no multiplier found for mutation '" .. tostring(mut) .. "', using 1")
-	end
-	return m or 1
+	return MUTATION_MULTI[mut] or 1
 end
 
 -- Hệ số RAP của mutation so với Normal: Normal = 1, còn lại = 10 x luck multi
@@ -3805,7 +3814,7 @@ function Trade.parseList(text)
 				if Trade.exclusive[e.name] then
 					Trade.fixed[e.name] = v
 				else
-					Trade.ovr[e.name] = v / (Trade.mutMulti(e.mut) / Trade.mutMulti("Rainbow")) / 1.5 ^ e.star
+					Trade.ovr[e.name] = v / (Trade.mutFactor(e.mut) / Trade.mutFactor("Rainbow")) / 3 ^ e.star
 				end
 			end
 			table.insert(list, e)
@@ -3820,12 +3829,11 @@ function Trade.points(e)
 	if Trade.fixed[e.name] then
 		return Trade.fixed[e.name]
 	end
-	local base = Trade.baseOf(e.name)
-	local rainbow0 = Trade.ovr[e.name] or (base and base * Trade.mutMulti("Rainbow")) or Trade.rap[e.name]
-	if not rainbow0 then
+	local r = Trade.ovr[e.name] or Trade.rap[e.name]
+	if not r then
 		return nil
 	end
-	return rainbow0 * Trade.mutMulti(e.mut) / Trade.mutMulti("Rainbow") * 1.5 ^ e.star
+	return r * Trade.mutFactor(e.mut) / Trade.mutFactor("Rainbow") * 3 ^ e.star
 end
 
 function Trade.luckOf(e, best)
@@ -4721,6 +4729,39 @@ local function buildUI()
 			keepBiomeStar = Value
 		end)
 
+		local markHold
+		local holdSlider = FarmTab:Slider({
+			Title = "Hold save amounts",
+			Desc = "Exact amount of each required treasure kept from merging.",
+			Step = 1,
+			Value = {
+				Min = 1,
+				Max = 10,
+				Default = math.clamp(holdSaveAmount, 1, 10),
+			},
+			Callback = function(Value)
+				holdSaveAmount = math.clamp(math.floor(Value), 1, 10)
+				if markHold then
+					markHold()
+				end
+				saveSettings()
+			end,
+		})
+		markHold = track(function()
+			return holdSaveAmount
+		end, function(now)
+			holdSlider:Set(math.clamp(now, 1, 10))
+		end)
+
+		multiDropdown(
+			FarmTab,
+			"Hold Whitelist Treasures",
+			"Hold save only applies to these 0 star treasures. Empty to hold all 0 star required treasures.",
+			TREASURE_LIST,
+			holdWhitelistTreasures,
+			treasureLabels
+		)
+
 		multiDropdown(
 			FarmTab,
 			"Treasure Blacklist",
@@ -4766,41 +4807,6 @@ local function buildUI()
 			end
 			return table.concat(lines, "\n")
 		end)
-	end
-
-	local function buildTreasuresTab()
-		local markHold
-		local holdSlider = TreasuresTab:Slider({
-			Title = "Hold item",
-			Desc = "Keeps this many 0★ treasures from merging.",
-			Step = 1,
-			Value = { Min = 1, Max = 10, Default = math.clamp(holdSaveAmount, 1, 10) },
-			Callback = function(Value)
-				holdSaveAmount = math.clamp(math.floor(Value), 1, 10)
-				if markHold then
-					markHold()
-				end
-				saveSettings()
-			end,
-		})
-		markHold = track(function()
-			return holdSaveAmount
-		end, function(now)
-			holdSlider:Set(math.clamp(now, 1, 10))
-		end)
-
-		local holdOptions = { "Ultimates" }
-		for _, name in ipairs(TREASURE_LIST) do
-			table.insert(holdOptions, name)
-		end
-		multiDropdown(
-			TreasuresTab,
-			"Hold Whitelist",
-			"Ultimates = every treasure with Ultimate rarity. Only 0★ items are held.",
-			holdOptions,
-			holdWhitelist,
-			treasureLabels
-		)
 	end
 
 	local function buildMiscTab()
@@ -5121,7 +5127,6 @@ local function buildUI()
 		})
 	end
 
-	buildTreasuresTab()
 	buildFarmTab()
 	buildMiscTab()
 	buildTreasuresTab()
